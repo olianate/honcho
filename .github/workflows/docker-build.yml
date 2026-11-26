@@ -1,58 +1,91 @@
-name: Build and Push Docker Image
+name: Build and Push Docker Images
 
 on:
   push:
-    branches:
-      - main
     tags:
-      - v*
+      - 'v*'
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  attestations: write
 
 jobs:
   build:
+    name: Build and push ${{ matrix.name }} image
     runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      packages: write
-      contents: read
-      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Main service image (root Dockerfile).
+          - name: honcho
+            context: .
+            dockerfile: ./Dockerfile
+            image: ${{ github.repository }}
+            build-args: |
+              INSTALL_LANCEDB=false
+              INSTALL_SURPRISAL=false
+          # MCP server image (mcp/Dockerfile).
+          - name: honcho-mcp
+            context: ./mcp
+            dockerfile: ./mcp/Dockerfile
+            image: ${{ github.repository }}-mcp
+            build-args: ''
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3.3.0
-        with:
-          platforms: linux/amd64, linux/arm64
-      - name: Docker meta
+        uses: docker/setup-buildx-action@v3
+
+      # GHCR requires lowercase repository names.
+      - name: Compute image name
+        id: image
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: echo "name=${REGISTRY}/${IMAGE,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v5.5.1
+        uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ steps.image.outputs.name }}
+          # The tag push (`v*`) is used verbatim as the image tag.
           tags: |
             type=ref,event=tag
-            type=raw,value=latest,enable={{is_default_branch}}
+
       - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3.1.0
+        uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and Push
+
+      - name: Build and push
         id: push
-        uses: docker/build-push-action@v5.3.0
+        uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ matrix.build-args }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
       - name: Generate artifact attestation
-        uses: actions/attest-build-provenance@v1.1.2
+        uses: actions/attest-build-provenance@v2
         with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
